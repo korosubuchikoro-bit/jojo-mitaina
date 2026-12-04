@@ -42,10 +42,47 @@ const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; cha
 // ---------- スコアボード ----------
 let board = {};
 try { board = JSON.parse(fs.readFileSync(BOARD_FILE, 'utf8')) || {}; } catch (e) { board = {}; }
+
+// ---- 記録の永続化（Upstash Redis） ----
+// Renderの無料プランは再起動・再デプロイでファイルが消えるため、環境変数が設定されていればRedisにも保存する。
+// UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN が未設定なら、従来どおりファイル保存のみ。
+const REDIS_URL = process.env.UPSTASH_REDIS_REST_URL || '';
+const REDIS_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || '';
+const REDIS_KEY = process.env.BOARD_KEY || 'disk-duel:board';
+const REDIS_ON = !!(REDIS_URL && REDIS_TOKEN);
+let remoteReady = false; // Redisから一度読み込めるまでは書き込まない（空データで上書きしないため）
+function redis(cmd) {
+  return fetch(REDIS_URL, { method: 'POST', headers: { Authorization: 'Bearer ' + REDIS_TOKEN, 'content-type': 'application/json' }, body: JSON.stringify(cmd) })
+    .then((r) => { if (!r.ok) throw new Error('redis http ' + r.status); return r.json(); });
+}
+function mergeInto(rows) {
+  Object.keys(rows || {}).forEach((k) => { const r = rows[k]; if (r && typeof r.kills === 'number' && (!board[k] || better(r, board[k]))) board[k] = r; });
+}
+function syncRemote() {
+  if (!REDIS_ON || remoteReady) return;
+  redis(['GET', REDIS_KEY]).then((j) => {
+    if (j && j.error) throw new Error(j.error);
+    if (j && j.result) mergeInto(JSON.parse(j.result));
+    remoteReady = true;
+    console.log('board synced with redis:', Object.keys(board).length, 'records');
+    saveBoard();
+  }).catch((e) => { console.log('board redis load failed (retry in 30s):', e.message); setTimeout(syncRemote, 30000); });
+}
+function writeBoard() {
+  try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(BOARD_FILE, JSON.stringify(board)); } catch (e) {}
+  if (!REDIS_ON || !remoteReady) return Promise.resolve();
+  return redis(['SET', REDIS_KEY, JSON.stringify(board)]).catch((e) => { console.log('board redis save failed (retry in 10s):', e.message); setTimeout(saveBoard, 10000); });
+}
+function trimBoard() { // 記録が増えすぎないよう、上位1000件だけ残す
+  const ks = Object.keys(board);
+  if (ks.length <= 2000) return;
+  ks.sort((a, b) => (better(board[a], board[b]) ? -1 : better(board[b], board[a]) ? 1 : 0));
+  ks.slice(1000).forEach((k) => { delete board[k]; });
+}
 let saveT = null;
 function saveBoard() {
   clearTimeout(saveT);
-  saveT = setTimeout(() => { try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(BOARD_FILE, JSON.stringify(board)); } catch (e) {} }, 2000);
+  saveT = setTimeout(writeBoard, 2000);
 }
 function better(a, b) { return a.kills > b.kills || (a.kills === b.kills && a.time < b.time); }
 const lastPost = {};
@@ -82,7 +119,7 @@ const server = http.createServer((req, res) => {
         if (lastPost[uid] && now - lastPost[uid] < 3000) { res.writeHead(429); res.end(); return; }
         lastPost[uid] = now;
         const row = { name: String(b.name || 'ななし').slice(0, 12), kills, time: Math.round(time * 10) / 10, ch: String(b.ch || '').slice(0, 20), at: now };
-        if (!board[uid] || better(row, board[uid])) { board[uid] = row; saveBoard(); }
+        if (!board[uid] || better(row, board[uid])) { board[uid] = row; trimBoard(); saveBoard(); }
         res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"ok":1}');
       });
       return;
@@ -152,3 +189,10 @@ setInterval(() => {
 }, 20000);
 
 server.listen(PORT, () => console.log('listening on', PORT));
+syncRemote();
+// 再デプロイ（SIGTERM）の直前に、保存待ちの記録を書き出す
+process.on('SIGTERM', () => {
+  clearTimeout(saveT);
+  const t = setTimeout(() => process.exit(0), 4000);
+  writeBoard().then(() => { clearTimeout(t); process.exit(0); });
+});
